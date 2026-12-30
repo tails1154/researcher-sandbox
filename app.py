@@ -60,8 +60,11 @@ def tool_shell(command, timeout=30):
 def tool_file(kind, path, content=""):
     p = safe_path(path)
     if kind == "create":
-        if p.exists(): raise FileExistsError(path)
-        in_container("mkdir -p " + str(p.parent) + " && touch " + str(p))
+        if docker_exec("-u", "agent", "researcher-agent", "test", "-e", str(p), check=False).returncode == 0: raise FileExistsError(path)
+        r = docker_exec("-u", "agent", "researcher-agent", "mkdir", "-p", str(p.parent), check=False)
+        if r.returncode: raise RuntimeError(r.stderr)
+        r = docker_exec("-u", "agent", "researcher-agent", "touch", str(p), check=False)
+        if r.returncode: raise RuntimeError(r.stderr)
         return "created " + path
     if kind == "write":
         # stdin avoids shell interpolation and works for arbitrary text.
@@ -75,9 +78,24 @@ def tool_file(kind, path, content=""):
         if old not in text: raise ValueError("patch target not found")
         return tool_file("write", path, text.replace(old, new, 1))
     if kind == "delete":
-        if not p.exists(): return "already absent " + path
-        in_container("mv " + str(p) + " /home/agent/.trash/" + p.name)
+        if docker_exec("-u", "agent", "researcher-agent", "test", "-e", str(p), check=False).returncode != 0: return "already absent " + path
+        r = docker_exec("-u", "agent", "researcher-agent", "mv", str(p), "/home/agent/.trash/" + p.name, check=False)
+        if r.returncode: raise RuntimeError(r.stderr)
         return "moved to .trash " + path
+
+def browse_files(path=""):
+    p = safe_path(path)
+    code = """import json,pathlib,sys
+p=pathlib.Path(sys.argv[1])
+if not p.exists(): raise SystemExit('not found')
+if p.is_dir():
+ print(json.dumps({'path':str(p.relative_to('/home/agent')) if p != pathlib.Path('/home/agent') else '', 'directory':True, 'entries':[{'name':x.name,'directory':x.is_dir(),'size':x.stat().st_size if x.is_file() else None} for x in sorted(p.iterdir(), key=lambda x:(not x.is_dir(),x.name.lower()))]}))
+else:
+ print(json.dumps({'path':str(p.relative_to('/home/agent')),'directory':False,'content':p.read_text(errors='replace')}))
+"""
+    r = docker_exec("-u", "agent", "researcher-agent", "python3", "-c", code, str(p), check=False)
+    if r.returncode: raise RuntimeError(r.stderr.strip() or "unable to browse files")
+    return json.loads(r.stdout)
 
 def web_search(q):
     url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote(q)
@@ -192,7 +210,24 @@ def run_session(max_steps=24, on_event=log, initial_prompt=""):
             messages.append({"role":"tool","tool_call_id":call["id"],"content":json.dumps(out, ensure_ascii=False)})
     return messages
 
-HTML = '''<!doctype html><html><head><meta name="viewport" content="width=device-width"><title>Researcher sandbox</title><script src="https://cdn.tailwindcss.com"></script></head><body class="bg-slate-950 text-slate-100 min-h-screen"><main class="max-w-6xl mx-auto p-6"><h1 class="text-3xl font-bold">Researcher</h1><p class="text-slate-400 mb-5">Live WebSocket agent · <span id="status">connecting</span></p><nav class="flex gap-2 mb-3"><button class="tab rounded bg-sky-600 px-4 py-2" data-pane="reasoning">Reasoning</button><button class="tab rounded bg-slate-700 px-4 py-2" data-pane="conversation">Conversation</button><button class="tab rounded bg-slate-700 px-4 py-2" data-pane="tools">Tools</button></nav><section id="reasoning" class="pane rounded bg-slate-900 p-4 min-h-[55vh] whitespace-pre-wrap font-mono text-sm text-sky-200"></section><section id="conversation" class="pane hidden rounded bg-slate-900 p-4 min-h-[55vh] whitespace-pre-wrap"></section><section id="tools" class="pane hidden rounded bg-slate-900 p-4 min-h-[55vh] whitespace-pre-wrap font-mono text-sm text-amber-200"></section><div class="mt-4 flex gap-2"><textarea id="q" class="grow rounded bg-slate-800 p-3" placeholder="Send an optional thought to Researcher"></textarea><button class="rounded bg-emerald-600 px-5" onclick="go()">Start / continue</button></div></main><script>const panes={reasoning:document.getElementById('reasoning'),conversation:document.getElementById('conversation'),tools:document.getElementById('tools')};document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{document.querySelectorAll('.pane').forEach(p=>p.classList.add('hidden'));panes[b.dataset.pane].classList.remove('hidden');document.querySelectorAll('.tab').forEach(x=>x.className='tab rounded bg-slate-700 px-4 py-2');b.className='tab rounded bg-sky-600 px-4 py-2'});function add(x){if(x.event==='reasoning_delta')panes.reasoning.textContent+=x.text;else if(x.event==='content_delta')panes.conversation.textContent+=x.text;else if(x.event==='assistant'&&!x.streamed){if(x.reasoning)panes.reasoning.textContent+='\\n'+x.reasoning+'\\n';if(x.content)panes.conversation.textContent+='\\n'+x.content+'\\n'}else if(x.event!=='assistant'){panes.tools.textContent+='\\n['+x.event+'] '+(x.tool||x.message||JSON.stringify(x.result||x))+'\\n'}Object.values(panes).forEach(p=>p.scrollTop=p.scrollHeight)}function connect(){let ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');ws.onopen=()=>document.getElementById('status').textContent='streaming live';ws.onmessage=e=>add(JSON.parse(e.data));ws.onclose=()=>{document.getElementById('status').textContent='reconnecting';setTimeout(connect,1000)}}function go(){let q=document.getElementById('q').value;panes.conversation.textContent+='\\nResearcher: '+q+'\\n';fetch('/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:q})})}connect();</script></body></html>'''
+HTML = '''<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Researcher</title><script src="https://cdn.tailwindcss.com"></script></head>
+<body class="min-h-screen bg-slate-950 text-slate-100"><main class="mx-auto max-w-7xl p-6">
+<div class="mb-6 flex items-end justify-between"><div><p class="mb-1 text-sm uppercase tracking-widest text-sky-400">Local autonomous lab</p><h1 class="text-4xl font-bold">Researcher</h1></div><span id="status" class="rounded-full bg-slate-800 px-3 py-1 text-sm text-slate-400">connecting</span></div>
+<nav class="mb-4 flex flex-wrap gap-2"><button class="tab rounded-lg bg-sky-600 px-4 py-2" data-pane="reasoning">Reasoning</button><button class="tab rounded-lg bg-slate-800 px-4 py-2" data-pane="conversation">Conversation</button><button class="tab rounded-lg bg-slate-800 px-4 py-2" data-pane="tools">Recent tool calls</button><button class="tab rounded-lg bg-slate-800 px-4 py-2" data-pane="files">Files</button></nav>
+<section id="reasoning" class="pane min-h-[55vh] rounded-xl border border-slate-800 bg-slate-900 p-5 font-mono text-sm leading-6 text-sky-200"></section>
+<section id="conversation" class="pane hidden min-h-[55vh] rounded-xl border border-slate-800 bg-slate-900 p-5 whitespace-pre-wrap"></section>
+<section id="tools" class="pane hidden min-h-[55vh] rounded-xl border border-slate-800 bg-slate-900 p-5 font-mono text-sm text-amber-200"></section>
+<section id="files" class="pane hidden min-h-[55vh] rounded-xl border border-slate-800 bg-slate-900 p-5"><div class="mb-3 flex gap-2"><button class="rounded bg-slate-700 px-3 py-1" onclick="loadFiles('')">Refresh</button><code id="file-path" class="p-1 text-slate-400">/home/agent</code></div><div id="file-list" class="grid gap-2 sm:grid-cols-2 lg:grid-cols-3"></div><pre id="file-content" class="mt-4 max-h-[45vh] overflow-auto whitespace-pre-wrap rounded bg-slate-950 p-4 text-sm text-slate-300"></pre></section>
+<div class="mt-4 flex gap-2"><textarea id="q" class="grow rounded-xl border border-slate-800 bg-slate-900 p-3 outline-none focus:border-sky-500" placeholder="Send an optional thought to Researcher"></textarea><button class="rounded-xl bg-emerald-600 px-5 font-medium hover:bg-emerald-500" onclick="go()">Start / continue</button></div></main>
+<script>
+const panes={reasoning:document.getElementById('reasoning'),conversation:document.getElementById('conversation'),tools:document.getElementById('tools'),files:document.getElementById('files')};
+document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{document.querySelectorAll('.pane').forEach(p=>p.classList.add('hidden'));panes[b.dataset.pane].classList.remove('hidden');document.querySelectorAll('.tab').forEach(x=>x.className='tab rounded-lg bg-slate-800 px-4 py-2');b.className='tab rounded-lg bg-sky-600 px-4 py-2';if(b.dataset.pane==='files')loadFiles('')});
+function add(x){if(x.event==='reasoning_delta')panes.reasoning.textContent+=x.text;else if(x.event==='content_delta')panes.conversation.textContent+=x.text;else if(x.event==='assistant'&&!x.streamed){if(x.reasoning)panes.reasoning.textContent+='\\n'+x.reasoning+'\\n';if(x.content)panes.conversation.textContent+='\\n'+x.content+'\\n'}else if(x.event!=='assistant')panes.tools.textContent+='\\n['+x.event+'] '+(x.tool||x.message||JSON.stringify(x.result||x))+'\\n';Object.values(panes).forEach(p=>p.scrollTop=p.scrollHeight)}
+function connect(){let ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');ws.onopen=()=>document.getElementById('status').textContent='streaming live';ws.onmessage=e=>add(JSON.parse(e.data));ws.onclose=()=>{document.getElementById('status').textContent='reconnecting';setTimeout(connect,1000)}}
+async function loadFiles(path){let r=await fetch('/fs?path='+encodeURIComponent(path));let x=await r.json();document.getElementById('file-path').textContent='/home/agent/'+x.path;let list=document.getElementById('file-list');list.textContent='';document.getElementById('file-content').textContent=x.directory?'':'loading';if(!x.directory){document.getElementById('file-content').textContent=x.content;return}for(let e of x.entries){let b=document.createElement('button');b.className='rounded-lg border border-slate-800 bg-slate-950 p-3 text-left hover:border-sky-500';b.textContent=(e.directory?'📁 ':'📄 ')+e.name;b.onclick=()=>loadFiles(x.path?x.path+'/'+e.name:e.name);list.append(b)}}
+function go(){let q=document.getElementById('q').value;panes.conversation.textContent+='\\nResearcher: '+q+'\\n';fetch('/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:q})})}connect();loadFiles('');
+</script></body></html>'''
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/ws":
@@ -224,7 +259,15 @@ class Handler(BaseHTTPRequestHandler):
             since = int(query.get("since", [0])[0])
             with LIVE_LOCK: events = [x for x in LIVE_EVENTS if x["id"] > since]
             out = json.dumps(events, ensure_ascii=False).encode(); self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Cache-Control", "no-store"); self.end_headers(); self.wfile.write(out); return
-        self.send_response(200); self.send_header("Content-Type","text/html"); self.end_headers(); self.wfile.write(HTML.encode())
+        if self.path.startswith("/fs"):
+            try:
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                result = browse_files(query.get("path", [""])[0])
+                out = json.dumps(result, ensure_ascii=False).encode(); self.send_response(200)
+            except Exception as e:
+                out = json.dumps({"error": str(e)}).encode(); self.send_response(500)
+            self.send_header("Content-Type", "application/json; charset=utf-8"); self.send_header("Cache-Control", "no-store"); self.end_headers(); self.wfile.write(out); return
+        self.send_response(200); self.send_header("Content-Type","text/html; charset=utf-8"); self.end_headers(); self.wfile.write(HTML.encode("utf-8"))
     def do_POST(self):
         if self.path != "/run": self.send_error(404); return
         global BASE_URL

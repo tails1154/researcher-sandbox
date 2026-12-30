@@ -39,6 +39,15 @@ class HarnessTests(unittest.TestCase):
     def test_ui_uses_websocket_and_not_polling(self):
         self.assertIn("new WebSocket", app.HTML)
         self.assertNotIn("fetch('/events", app.HTML)
+        self.assertIn("loadFiles", app.HTML)
+
+    @patch("app.docker_exec")
+    def test_file_browser_is_container_backed(self, docker_exec):
+        docker_exec.return_value = subprocess.CompletedProcess([], 0, '{"path":"","directory":true,"entries":[]}', "")
+        result = app.browse_files("")
+        self.assertTrue(result["directory"])
+        command = docker_exec.call_args.args
+        self.assertEqual(command[:3], ("-u", "agent", "researcher-agent"))
 
     @patch("app.subprocess.run")
     def test_tool_log_is_jsonl_payload(self, run):

@@ -13,7 +13,7 @@ A deliberately unassigned local-LLM sandbox. `app.py` runs a non-root Debian age
 python3 app.py --autostart --webui
 ```
 
-Then open <http://127.0.0.1:8000>. The conversation addresses the model as **Researcher**. The model has no assigned task and can choose what to explore. With `--autostart`, sessions continue forever; each session has a bounded context and hands off through the journal.
+Then open <http://127.0.0.1:6205>. The conversation addresses the model as **Researcher**. The UI uses a WebSocket for live token delivery and includes Reasoning, Conversation, Recent tool calls, and a `/home/agent` file browser. With `--autostart`, sessions continue forever; each session has a bounded context and hands off through the journal.
 
 Useful options:
 
@@ -25,11 +25,11 @@ Useful options:
 --llama URL   OpenAI-compatible llama-server URL
 ```
 
-The agent can use shell, web search, Wikipedia, package installation, and confined file tools. File tools can only access `/home/agent`; `delete_file` moves files into `/home/agent/.trash` so accidental deletion is recoverable during the current volume's lifetime. Every call and result is recorded in `/home/agent/tool-log.jsonl` and the agent is instructed to write `/home/agent/journal.md` before a session ends.
+The agent can use shell, keyless DuckDuckGo web search, Wikipedia, package installation, and confined file tools. File tools can only access `/home/agent`; `delete_file` moves files into `/home/agent/.trash` so accidental deletion is recoverable during the current volume's lifetime. Every call and result is recorded in `/home/agent/tool-log.jsonl` and the agent is instructed to write `/home/agent/journal.md` before a session ends.
 
 ## Security model
 
-The agent container has no host mounts, Docker socket, privileges, sudo, secrets, or host environment variables. It runs as UID 1000 with dropped capabilities, `no-new-privileges`, read-only root filesystem, a tmpfs for `/tmp`, resource limits, and a dedicated Docker `internal` network. The only peer on that network is the allowlisted Debian-mirror apt proxy. The proxy has its own egress network and rejects non-Debian hosts.
+The agent container has no host mounts, Docker socket, privileges, sudo, secrets, or host environment variables. It runs as UID 1000 with dropped capabilities, `no-new-privileges`, tmpfs-backed temporary apt state, resource limits, and a dedicated Docker `internal` network. The only peer on that network is the allowlisted Debian-mirror apt proxy. The proxy has its own egress network and rejects non-Debian hosts.
 
 This is a containment boundary, not a kernel sandbox. Keep Docker and the host patched, and do not treat a local LLM as trusted code.
 
