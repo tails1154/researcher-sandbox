@@ -1,4 +1,5 @@
 import json
+import inspect
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -40,6 +41,10 @@ class HarnessTests(unittest.TestCase):
         self.assertIn("new WebSocket", app.HTML)
         self.assertNotIn("fetch('/events", app.HTML)
         self.assertIn("loadFiles", app.HTML)
+        self.assertIn("TOOL CALL", app.HTML)
+
+    def test_reset_flag_exists(self):
+        self.assertIn('add_argument("--reset",action="store_true")', inspect.getsource(app.main))
 
     @patch("app.docker_exec")
     def test_file_browser_is_container_backed(self, docker_exec):
