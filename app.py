@@ -6,8 +6,9 @@ from pathlib import Path
 
 ROOT = "/home/agent"
 COMPOSE = ["docker", "compose", "-f", str(Path(__file__).parent / "docker-compose.yml")]
-BASE_URL = "http://127.0.0.1:8080/v1"
+BASE_URL = "http://127.0.0.1:5933/v1"
 MAX_CONTEXT = 12000
+LIVE_EVENTS, LIVE_LOCK = [], threading.Lock()
 
 def docker(*args, check=True):
     return subprocess.run(COMPOSE + list(args), text=True, capture_output=True, check=check)
@@ -20,6 +21,13 @@ def in_container(command):
 
 def log(event, **data):
     print(json.dumps({"event": event, **data}, ensure_ascii=False), flush=True)
+
+def live_event(event, **data):
+    item = {"id": time.time_ns(), "event": event, **data}
+    with LIVE_LOCK:
+        LIVE_EVENTS.append(item)
+        del LIVE_EVENTS[:-1000]
+    log(event, **data)
 
 def safe_path(name):
     p = Path(ROOT) / name
@@ -119,7 +127,8 @@ def run_session(max_steps=24, on_event=log, initial_prompt=""):
         if len(json.dumps(messages)) > MAX_CONTEXT:
             messages = messages[:1] + [{"role":"system","content":"Older context was summarized. Continue from the journal and current state."}] + messages[-6:]
         res = call_llama(messages); msg = res["choices"][0]["message"]; messages.append(msg)
-        on_event("assistant", step=step+1, content=msg.get("content", ""), remaining=max_steps-step-1)
+        reasoning = msg.get("reasoning_content") or msg.get("reasoning") or msg.get("thinking") or ""
+        on_event("assistant", step=step+1, content=msg.get("content", ""), reasoning=reasoning, remaining=max_steps-step-1)
         calls = msg.get("tool_calls", [])
         if not calls: break
         for call in calls:
@@ -142,18 +151,21 @@ def run_session(max_steps=24, on_event=log, initial_prompt=""):
             messages.append({"role":"tool","tool_call_id":call["id"],"content":json.dumps(out, ensure_ascii=False)})
     return messages
 
-HTML = '''<!doctype html><meta name="viewport" content="width=device-width"><title>Researcher sandbox</title><style>body{font:16px system-ui;max-width:900px;margin:2em auto}#log{white-space:pre-wrap;background:#111;color:#eee;padding:1em;min-height:60vh}textarea{width:100%;height:4em}button{padding:.7em 1em}</style><h1>Researcher</h1><p>Local autonomous sandbox</p><div id="log"></div><textarea id="q" placeholder="Send an optional thought to Researcher"></textarea><button onclick="go()">Start / continue</button><script>async function go(){let q=document.getElementById('q').value;document.getElementById('log').textContent+='\\nYou: '+q+'\\n';let r=await fetch('/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:q})});let j=await r.json();document.getElementById('log').textContent+=JSON.stringify(j,null,2);}</script>'''
+HTML = '''<!doctype html><meta name="viewport" content="width=device-width"><title>Researcher sandbox</title><style>body{font:16px system-ui;max-width:1000px;margin:2em auto;background:#f4f4f4}#log{white-space:pre-wrap;background:#111;color:#eee;padding:1em;min-height:60vh;overflow:auto}.reasoning{color:#9cdcfe}.tool{color:#dcdcaa}.assistant{color:#d4d4d4}textarea{width:100%;height:4em}button{padding:.7em 1em}</style><h1>Researcher</h1><p>Local autonomous sandbox · <span id="status">idle</span></p><div id="log"></div><textarea id="q" placeholder="Send an optional thought to Researcher"></textarea><button onclick="go()">Start / continue</button><script>let cursor=0;function add(x){let d=document.createElement('div');d.className=x.event;if(x.event==='assistant'){if(x.reasoning){let r=document.createElement('div');r.className='reasoning';r.textContent='[reasoning]\n'+x.reasoning;d.append(r)}if(x.content){let c=document.createElement('div');c.textContent=x.content;d.append(c)}d.textContent=d.textContent||'[assistant step '+x.step+']'}else{d.textContent='['+x.event+'] '+(x.tool||x.message||JSON.stringify(x.result||x))}document.getElementById('log').append(d);d.scrollIntoView(false)}async function poll(){let r=await fetch('/events?since='+cursor);let xs=await r.json();for(let x of xs){cursor=Math.max(cursor,x.id);add(x)}document.getElementById('status').textContent=xs.length?'running':'waiting';setTimeout(poll,400)}async function go(){let q=document.getElementById('q').value;add({event:'researcher',content:q});await fetch('/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:q})})}poll();</script>'''
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path.startswith("/events"):
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            since = int(query.get("since", [0])[0])
+            with LIVE_LOCK: events = [x for x in LIVE_EVENTS if x["id"] > since]
+            out = json.dumps(events, ensure_ascii=False).encode(); self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Cache-Control", "no-store"); self.end_headers(); self.wfile.write(out); return
         self.send_response(200); self.send_header("Content-Type","text/html"); self.end_headers(); self.wfile.write(HTML.encode())
     def do_POST(self):
         if self.path != "/run": self.send_error(404); return
         global BASE_URL
         data=json.loads(self.rfile.read(int(self.headers.get("Content-Length",0))) or b"{}")
-        events=[]
-        try: run_session(on_event=lambda e,**d: events.append({"event":e,**d}), initial_prompt=data.get("prompt", ""))
-        except Exception as e: events.append({"event":"error","error":str(e)})
-        out=json.dumps(events).encode(); self.send_response(200); self.send_header("Content-Type","application/json"); self.end_headers(); self.wfile.write(out)
+        threading.Thread(target=lambda: run_session(on_event=live_event, initial_prompt=data.get("prompt", "")), name="web-session", daemon=True).start()
+        out=json.dumps({"started": True}).encode(); self.send_response(202); self.send_header("Content-Type","application/json"); self.end_headers(); self.wfile.write(out)
 
 def tests():
     print("== network isolation ==")
@@ -183,13 +195,13 @@ def main():
     if a.test: tests(); return
     def forever():
         while True:
-            try: run_session(a.steps)
+            try: run_session(a.steps, on_event=live_event)
             except Exception as e: log("session_error", error=str(e))
             time.sleep(1)
     if a.webui:
         if a.autostart: threading.Thread(target=forever, daemon=True).start()
-        print("Web UI listening on http://0.0.0.0:8000", flush=True)
-        ThreadingHTTPServer(("0.0.0.0",8000),Handler).serve_forever()
+        print("Web UI listening on http://0.0.0.0:6205", flush=True)
+        ThreadingHTTPServer(("0.0.0.0",6205),Handler).serve_forever()
     elif a.autostart: forever()
     else: p.error("choose --autostart, --webui, or --test")
 if __name__ == "__main__": main()
