@@ -25,7 +25,7 @@ Useful options:
 --llama URL   OpenAI-compatible llama-server URL
 ```
 
-The agent can use shell, keyless DuckDuckGo web search, Wikipedia, package installation, and confined file tools. File tools can only access `/home/agent`; `delete_file` moves files into `/home/agent/.trash` so accidental deletion is recoverable during the current volume's lifetime. Every call and result is recorded in `/home/agent/tool-log.jsonl` and the agent is instructed to write `/home/agent/journal.md` before a session ends.
+The agent can use shell, keyless Purili web search, Wikipedia, package installation, and confined file tools. Purili also exposes a no-auth MCP endpoint at `https://puri.li/mcp`; the harness uses its documented JSON search endpoint directly because the harness itself is not an MCP client. File tools can only access `/home/agent`; `delete_file` moves files into `/home/agent/.trash` so accidental deletion is recoverable during the current volume's lifetime. Every call and result is recorded in `/home/agent/tool-log.jsonl` and the agent is instructed to write `/home/agent/journal.md` before a session ends.
 
 ## Security model
 

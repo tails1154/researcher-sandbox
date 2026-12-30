@@ -7,6 +7,7 @@ from pathlib import Path
 ROOT = "/home/agent"
 COMPOSE = ["docker", "compose", "-f", str(Path(__file__).parent / "docker-compose.yml")]
 BASE_URL = "http://127.0.0.1:5933/v1"
+SEARCH_URL = "https://puri.li/api/search"
 MAX_CONTEXT = 12000
 LIVE_EVENTS, LIVE_LOCK = [], threading.Lock()
 WS_CLIENTS, WS_LOCK = set(), threading.Lock()
@@ -98,9 +99,15 @@ else:
     return json.loads(r.stdout)
 
 def web_search(q):
-    url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote(q)
+    url = SEARCH_URL + "?" + urllib.parse.urlencode({"q": q, "page": 1})
     req = urllib.request.Request(url, headers={"User-Agent": "Researcher/1.0"})
-    return urllib.request.urlopen(req, timeout=20).read().decode("utf-8", "replace")
+    data = json.loads(urllib.request.urlopen(req, timeout=20).read().decode("utf-8", "replace"))
+    results = data.get("results", [])
+    if not results: return "No results from the keyless Purili search provider."
+    lines = ["Search provider: Purili (keyless public index)"]
+    for i, result in enumerate(results, 1):
+        lines.append(f"[{i}] {result.get('title', '')}\n{result.get('url', '')}\n{result.get('description', '')}")
+    return "\n\n".join(lines)
 
 def wikipedia(title):
     url = "https://en.wikipedia.org/api/rest_v1/page/summary/" + urllib.parse.quote(title.replace(" ", "_"))

@@ -58,6 +58,18 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(record["tool"], "shell")
         self.assertEqual(record["result"]["returncode"], 0)
 
+    @patch("app.urllib.request.urlopen")
+    def test_web_search_uses_keyless_purili_provider(self, urlopen):
+        class Response:
+            def read(self):
+                return b'{"results":[{"title":"Example","url":"https://example.com","description":"A result"}]}'
+        urlopen.return_value = Response()
+        result = app.web_search("test query")
+        request = urlopen.call_args.args[0]
+        self.assertIn("puri.li/api/search", request.full_url)
+        self.assertIn("test+query", request.full_url)
+        self.assertIn("Purili", result)
+
 
 if __name__ == "__main__":
     unittest.main()
