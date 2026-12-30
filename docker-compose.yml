@@ -1,0 +1,42 @@
+services:
+  apt-proxy:
+    build: ./proxy
+    networks:
+      - sandbox
+      - egress
+    restart: unless-stopped
+
+  agent:
+    container_name: researcher-agent
+    build: ./agent
+    depends_on:
+      - apt-proxy
+    user: "1000:1000"
+    tmpfs:
+      - /tmp:size=128m,mode=1777
+      - /tmp/apt-archives:size=256m,mode=1777
+      - /tmp/apt-lists:size=64m,mode=1777
+      - /run:size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    pids_limit: 128
+    mem_limit: 768m
+    cpus: 1.5
+    memswap_limit: 768m
+    volumes:
+      - agent-home:/home/agent
+    networks:
+      - sandbox
+    environment:
+      http_proxy: http://apt-proxy:3142
+      https_proxy: http://apt-proxy:3142
+      no_proxy: localhost,127.0.0.1
+
+networks:
+  sandbox:
+    internal: true
+  egress: {}
+
+volumes:
+  agent-home:
