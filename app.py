@@ -31,10 +31,9 @@ def live_event(event, **data):
 
 def safe_path(name):
     p = Path(ROOT) / name
-    if p != Path(ROOT) and ROOT not in str(p.resolve(strict=False)).split(os.sep)[:3]:
-        raise ValueError("path must remain under /home/agent")
-    # lexical guard catches ../ before the container exists
-    if Path(name).is_absolute() or ".." in Path(name).parts:
+    try:
+        p.resolve(strict=False).relative_to(Path(ROOT))
+    except ValueError:
         raise ValueError("path must be relative to /home/agent")
     return p
 
@@ -112,10 +111,34 @@ def persist_tool_log(name, args, result):
     except Exception:
         pass
 
-def call_llama(messages):
-    body = json.dumps({"model":"local","messages":messages,"tools":TOOLS,"tool_choice":"auto","temperature":0.7}).encode()
+def call_llama(messages, on_delta=None):
+    body = json.dumps({"model":"local","messages":messages,"tools":TOOLS,"tool_choice":"auto","temperature":0.7,"stream":True}).encode()
     req = urllib.request.Request(BASE_URL.rstrip("/")+"/chat/completions", body, {"Content-Type":"application/json"})
-    return json.loads(urllib.request.urlopen(req, timeout=180).read())
+    response = urllib.request.urlopen(req, timeout=180)
+    first = response.readline()
+    if not first.startswith(b"data:"):
+        return json.loads(first + response.read())
+    content, reasoning, calls = "", "", {}
+    def emit(kind, text):
+        if text and on_delta: on_delta(kind, text)
+    for raw in [first] + list(response):
+        line = raw.decode("utf-8", "replace").strip()
+        if not line or not line.startswith("data:"): continue
+        payload = line[5:].strip()
+        if payload == "[DONE]": break
+        try: delta = json.loads(payload)["choices"][0].get("delta", {})
+        except (ValueError, KeyError, IndexError): continue
+        piece = delta.get("content") or ""
+        content += piece; emit("content_delta", piece)
+        think = delta.get("reasoning_content") or delta.get("reasoning") or delta.get("thinking") or ""
+        reasoning += think; emit("reasoning_delta", think)
+        for part in delta.get("tool_calls") or []:
+            index = part.get("index", 0); call = calls.setdefault(index, {"id":"", "type":"function", "function":{"name":"", "arguments":""}})
+            call["id"] += part.get("id") or ""
+            fn = part.get("function") or {}; call["function"]["name"] += fn.get("name") or ""; call["function"]["arguments"] += fn.get("arguments") or ""
+    message = {"role":"assistant", "content":content, "reasoning_content":reasoning}
+    if calls: message["tool_calls"] = list(calls.values())
+    return {"choices":[{"message":message}]}
 
 def run_session(max_steps=24, on_event=log, initial_prompt=""):
     journal = ""
@@ -126,7 +149,7 @@ def run_session(max_steps=24, on_event=log, initial_prompt=""):
     for step in range(max_steps):
         if len(json.dumps(messages)) > MAX_CONTEXT:
             messages = messages[:1] + [{"role":"system","content":"Older context was summarized. Continue from the journal and current state."}] + messages[-6:]
-        res = call_llama(messages); msg = res["choices"][0]["message"]; messages.append(msg)
+        res = call_llama(messages, on_delta=lambda kind, text: on_event(kind, step=step+1, text=text, remaining=max_steps-step-1)); msg = res["choices"][0]["message"]; messages.append(msg)
         reasoning = msg.get("reasoning_content") or msg.get("reasoning") or msg.get("thinking") or ""
         on_event("assistant", step=step+1, content=msg.get("content", ""), reasoning=reasoning, remaining=max_steps-step-1)
         calls = msg.get("tool_calls", [])
@@ -151,7 +174,7 @@ def run_session(max_steps=24, on_event=log, initial_prompt=""):
             messages.append({"role":"tool","tool_call_id":call["id"],"content":json.dumps(out, ensure_ascii=False)})
     return messages
 
-HTML = '''<!doctype html><meta name="viewport" content="width=device-width"><title>Researcher sandbox</title><style>body{font:16px system-ui;max-width:1000px;margin:2em auto;background:#f4f4f4}#log{white-space:pre-wrap;background:#111;color:#eee;padding:1em;min-height:60vh;overflow:auto}.reasoning{color:#9cdcfe}.tool{color:#dcdcaa}.assistant{color:#d4d4d4}textarea{width:100%;height:4em}button{padding:.7em 1em}</style><h1>Researcher</h1><p>Local autonomous sandbox · <span id="status">idle</span></p><div id="log"></div><textarea id="q" placeholder="Send an optional thought to Researcher"></textarea><button onclick="go()">Start / continue</button><script>let cursor=0;function add(x){let d=document.createElement('div');d.className=x.event;if(x.event==='assistant'){if(x.reasoning){let r=document.createElement('div');r.className='reasoning';r.textContent='[reasoning]\n'+x.reasoning;d.append(r)}if(x.content){let c=document.createElement('div');c.textContent=x.content;d.append(c)}d.textContent=d.textContent||'[assistant step '+x.step+']'}else{d.textContent='['+x.event+'] '+(x.tool||x.message||JSON.stringify(x.result||x))}document.getElementById('log').append(d);d.scrollIntoView(false)}async function poll(){let r=await fetch('/events?since='+cursor);let xs=await r.json();for(let x of xs){cursor=Math.max(cursor,x.id);add(x)}document.getElementById('status').textContent=xs.length?'running':'waiting';setTimeout(poll,400)}async function go(){let q=document.getElementById('q').value;add({event:'researcher',content:q});await fetch('/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:q})})}poll();</script>'''
+HTML = '''<!doctype html><html><head><meta name="viewport" content="width=device-width"><title>Researcher sandbox</title><script src="https://cdn.tailwindcss.com"></script></head><body class="bg-slate-950 text-slate-100 min-h-screen"><main class="max-w-6xl mx-auto p-6"><h1 class="text-3xl font-bold">Researcher</h1><p class="text-slate-400 mb-5">Live local agent · <span id="status">waiting</span></p><nav class="flex gap-2 mb-3"><button class="tab rounded bg-sky-600 px-4 py-2" data-pane="reasoning">Reasoning</button><button class="tab rounded bg-slate-700 px-4 py-2" data-pane="conversation">Conversation</button><button class="tab rounded bg-slate-700 px-4 py-2" data-pane="tools">Tools</button></nav><section id="reasoning" class="pane rounded bg-slate-900 p-4 min-h-[55vh] whitespace-pre-wrap font-mono text-sm text-sky-200"></section><section id="conversation" class="pane hidden rounded bg-slate-900 p-4 min-h-[55vh] whitespace-pre-wrap"></section><section id="tools" class="pane hidden rounded bg-slate-900 p-4 min-h-[55vh] whitespace-pre-wrap font-mono text-sm text-amber-200"></section><div class="mt-4 flex gap-2"><textarea id="q" class="grow rounded bg-slate-800 p-3" placeholder="Send an optional thought to Researcher"></textarea><button class="rounded bg-emerald-600 px-5" onclick="go()">Start / continue</button></div></main><script>let cursor=0;const panes={reasoning:document.getElementById('reasoning'),conversation:document.getElementById('conversation'),tools:document.getElementById('tools')};document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{document.querySelectorAll('.pane').forEach(p=>p.classList.add('hidden'));panes[b.dataset.pane].classList.remove('hidden');document.querySelectorAll('.tab').forEach(x=>x.className='tab rounded bg-slate-700 px-4 py-2');b.className='tab rounded bg-sky-600 px-4 py-2'});function add(x){if(x.event==='reasoning_delta')panes.reasoning.textContent+=x.text;else if(x.event==='content_delta')panes.conversation.textContent+=x.text;else if(x.event==='assistant'){if(x.reasoning)panes.reasoning.textContent+='\\n'+x.reasoning+'\\n';if(x.content)panes.conversation.textContent+='\\n'+x.content+'\\n'}else{panes.tools.textContent+='\\n['+x.event+'] '+(x.tool||x.message||JSON.stringify(x.result||x))+'\\n'}Object.values(panes).forEach(p=>p.scrollTop=p.scrollHeight)}async function poll(){try{let r=await fetch('/events?since='+cursor,{cache:'no-store'});let xs=await r.json();for(let x of xs){cursor=Math.max(cursor,x.id);add(x)}document.getElementById('status').textContent=xs.length?'streaming live':'waiting'}finally{setTimeout(poll,250)}}async function go(){let q=document.getElementById('q').value;panes.conversation.textContent+='\\nResearcher: '+q+'\\n';await fetch('/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:q})})}poll();</script></body></html>'''
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith("/events"):
