@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Researcher sandbox harness and browser UI; standard library only."""
-import argparse, json, os, re, shutil, subprocess, sys, threading, time, urllib.parse, urllib.request, uuid
+import argparse, base64, hashlib, json, os, re, shutil, socket, struct, subprocess, sys, threading, time, urllib.parse, urllib.request, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -9,15 +9,16 @@ COMPOSE = ["docker", "compose", "-f", str(Path(__file__).parent / "docker-compos
 BASE_URL = "http://127.0.0.1:5933/v1"
 MAX_CONTEXT = 12000
 LIVE_EVENTS, LIVE_LOCK = [], threading.Lock()
+WS_CLIENTS, WS_LOCK = set(), threading.Lock()
 
 def docker(*args, check=True):
     return subprocess.run(COMPOSE + list(args), text=True, capture_output=True, check=check)
 
-def docker_exec(*args, check=True):
-    return subprocess.run(["docker", "exec", *args], text=True, capture_output=True, check=check)
+def docker_exec(*args, check=True, timeout=None):
+    return subprocess.run(["docker", "exec", *args], text=True, capture_output=True, check=check, timeout=timeout)
 
 def in_container(command):
-    return docker("exec", "-u", "agent", "researcher-agent", "bash", "-lc", command, check=False)
+    return docker_exec("-u", "agent", "researcher-agent", "bash", "-lc", command, check=False)
 
 def log(event, **data):
     print(json.dumps({"event": event, **data}, ensure_ascii=False), flush=True)
@@ -27,7 +28,22 @@ def live_event(event, **data):
     with LIVE_LOCK:
         LIVE_EVENTS.append(item)
         del LIVE_EVENTS[:-1000]
+    frame = websocket_frame(json.dumps(item, ensure_ascii=False))
+    with WS_LOCK:
+        dead = []
+        for client in WS_CLIENTS:
+            try: client.sendall(frame)
+            except OSError: dead.append(client)
+        for client in dead: WS_CLIENTS.discard(client)
     log(event, **data)
+
+def websocket_frame(text):
+    payload = text.encode("utf-8")
+    size = len(payload)
+    if size < 126: header = bytes([0x81, size])
+    elif size < 65536: header = bytes([0x81, 126]) + struct.pack("!H", size)
+    else: header = bytes([0x81, 127]) + struct.pack("!Q", size)
+    return header + payload
 
 def safe_path(name):
     p = Path(ROOT) / name
@@ -38,7 +54,7 @@ def safe_path(name):
     return p
 
 def tool_shell(command, timeout=30):
-    r = subprocess.run(COMPOSE + ["exec", "-u", "agent", "researcher-agent", "bash", "-lc", command], text=True, capture_output=True, timeout=max(1, min(int(timeout), 300)))
+    r = docker_exec("-u", "agent", "researcher-agent", "bash", "-lc", command, check=False, timeout=max(1, min(int(timeout), 300)))
     return {"returncode": r.returncode, "stdout": r.stdout, "stderr": r.stderr}
 
 def tool_file(kind, path, content=""):
@@ -50,7 +66,7 @@ def tool_file(kind, path, content=""):
     if kind == "write":
         # stdin avoids shell interpolation and works for arbitrary text.
         payload = content.encode()
-        proc = subprocess.run(COMPOSE + ["exec", "-T", "-u", "agent", "-i", "researcher-agent", "python3", "-c", "import pathlib,sys; pathlib.Path(sys.argv[1]).write_text(sys.stdin.read());", str(p)], input=payload, capture_output=True)
+        proc = subprocess.run(["docker", "exec", "-i", "-u", "agent", "researcher-agent", "python3", "-c", "import pathlib,sys; pathlib.Path(sys.argv[1]).write_text(sys.stdin.read());", str(p)], input=payload, capture_output=True)
         if proc.returncode: raise RuntimeError(proc.stderr.decode())
         return "wrote " + path
     if kind == "patch":
@@ -107,7 +123,7 @@ def persist_tool_log(name, args, result):
     record = json.dumps({"time": time.time(), "tool": name, "args": args, "result": result}, ensure_ascii=False)
     payload = record + "\n"
     try:
-        subprocess.run(COMPOSE + ["exec", "-T", "-u", "agent", "-i", "researcher-agent", "python3", "-c", "import pathlib,sys; pathlib.Path('/home/agent/tool-log.jsonl').open('a').write(sys.stdin.read())"], input=payload.encode(), capture_output=True, check=False)
+        subprocess.run(["docker", "exec", "-i", "-u", "agent", "researcher-agent", "python3", "-c", "import pathlib,sys; pathlib.Path('/home/agent/tool-log.jsonl').open('a').write(sys.stdin.read())"], input=payload.encode(), capture_output=True, check=False)
     except Exception:
         pass
 
@@ -117,7 +133,9 @@ def call_llama(messages, on_delta=None):
     response = urllib.request.urlopen(req, timeout=180)
     first = response.readline()
     if not first.startswith(b"data:"):
-        return json.loads(first + response.read())
+        result = json.loads(first + response.read())
+        result["_streamed"] = False
+        return result
     content, reasoning, calls = "", "", {}
     def emit(kind, text):
         if text and on_delta: on_delta(kind, text)
@@ -138,7 +156,7 @@ def call_llama(messages, on_delta=None):
             fn = part.get("function") or {}; call["function"]["name"] += fn.get("name") or ""; call["function"]["arguments"] += fn.get("arguments") or ""
     message = {"role":"assistant", "content":content, "reasoning_content":reasoning}
     if calls: message["tool_calls"] = list(calls.values())
-    return {"choices":[{"message":message}]}
+    return {"choices":[{"message":message}], "_streamed":True}
 
 def run_session(max_steps=24, on_event=log, initial_prompt=""):
     journal = ""
@@ -151,7 +169,7 @@ def run_session(max_steps=24, on_event=log, initial_prompt=""):
             messages = messages[:1] + [{"role":"system","content":"Older context was summarized. Continue from the journal and current state."}] + messages[-6:]
         res = call_llama(messages, on_delta=lambda kind, text: on_event(kind, step=step+1, text=text, remaining=max_steps-step-1)); msg = res["choices"][0]["message"]; messages.append(msg)
         reasoning = msg.get("reasoning_content") or msg.get("reasoning") or msg.get("thinking") or ""
-        on_event("assistant", step=step+1, content=msg.get("content", ""), reasoning=reasoning, remaining=max_steps-step-1)
+        on_event("assistant", step=step+1, content=msg.get("content", ""), reasoning=reasoning, streamed=res.get("_streamed", False), remaining=max_steps-step-1)
         calls = msg.get("tool_calls", [])
         if not calls: break
         for call in calls:
@@ -174,9 +192,33 @@ def run_session(max_steps=24, on_event=log, initial_prompt=""):
             messages.append({"role":"tool","tool_call_id":call["id"],"content":json.dumps(out, ensure_ascii=False)})
     return messages
 
-HTML = '''<!doctype html><html><head><meta name="viewport" content="width=device-width"><title>Researcher sandbox</title><script src="https://cdn.tailwindcss.com"></script></head><body class="bg-slate-950 text-slate-100 min-h-screen"><main class="max-w-6xl mx-auto p-6"><h1 class="text-3xl font-bold">Researcher</h1><p class="text-slate-400 mb-5">Live local agent · <span id="status">waiting</span></p><nav class="flex gap-2 mb-3"><button class="tab rounded bg-sky-600 px-4 py-2" data-pane="reasoning">Reasoning</button><button class="tab rounded bg-slate-700 px-4 py-2" data-pane="conversation">Conversation</button><button class="tab rounded bg-slate-700 px-4 py-2" data-pane="tools">Tools</button></nav><section id="reasoning" class="pane rounded bg-slate-900 p-4 min-h-[55vh] whitespace-pre-wrap font-mono text-sm text-sky-200"></section><section id="conversation" class="pane hidden rounded bg-slate-900 p-4 min-h-[55vh] whitespace-pre-wrap"></section><section id="tools" class="pane hidden rounded bg-slate-900 p-4 min-h-[55vh] whitespace-pre-wrap font-mono text-sm text-amber-200"></section><div class="mt-4 flex gap-2"><textarea id="q" class="grow rounded bg-slate-800 p-3" placeholder="Send an optional thought to Researcher"></textarea><button class="rounded bg-emerald-600 px-5" onclick="go()">Start / continue</button></div></main><script>let cursor=0;const panes={reasoning:document.getElementById('reasoning'),conversation:document.getElementById('conversation'),tools:document.getElementById('tools')};document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{document.querySelectorAll('.pane').forEach(p=>p.classList.add('hidden'));panes[b.dataset.pane].classList.remove('hidden');document.querySelectorAll('.tab').forEach(x=>x.className='tab rounded bg-slate-700 px-4 py-2');b.className='tab rounded bg-sky-600 px-4 py-2'});function add(x){if(x.event==='reasoning_delta')panes.reasoning.textContent+=x.text;else if(x.event==='content_delta')panes.conversation.textContent+=x.text;else if(x.event==='assistant'){if(x.reasoning)panes.reasoning.textContent+='\\n'+x.reasoning+'\\n';if(x.content)panes.conversation.textContent+='\\n'+x.content+'\\n'}else{panes.tools.textContent+='\\n['+x.event+'] '+(x.tool||x.message||JSON.stringify(x.result||x))+'\\n'}Object.values(panes).forEach(p=>p.scrollTop=p.scrollHeight)}async function poll(){try{let r=await fetch('/events?since='+cursor,{cache:'no-store'});let xs=await r.json();for(let x of xs){cursor=Math.max(cursor,x.id);add(x)}document.getElementById('status').textContent=xs.length?'streaming live':'waiting'}finally{setTimeout(poll,250)}}async function go(){let q=document.getElementById('q').value;panes.conversation.textContent+='\\nResearcher: '+q+'\\n';await fetch('/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:q})})}poll();</script></body></html>'''
+HTML = '''<!doctype html><html><head><meta name="viewport" content="width=device-width"><title>Researcher sandbox</title><script src="https://cdn.tailwindcss.com"></script></head><body class="bg-slate-950 text-slate-100 min-h-screen"><main class="max-w-6xl mx-auto p-6"><h1 class="text-3xl font-bold">Researcher</h1><p class="text-slate-400 mb-5">Live WebSocket agent · <span id="status">connecting</span></p><nav class="flex gap-2 mb-3"><button class="tab rounded bg-sky-600 px-4 py-2" data-pane="reasoning">Reasoning</button><button class="tab rounded bg-slate-700 px-4 py-2" data-pane="conversation">Conversation</button><button class="tab rounded bg-slate-700 px-4 py-2" data-pane="tools">Tools</button></nav><section id="reasoning" class="pane rounded bg-slate-900 p-4 min-h-[55vh] whitespace-pre-wrap font-mono text-sm text-sky-200"></section><section id="conversation" class="pane hidden rounded bg-slate-900 p-4 min-h-[55vh] whitespace-pre-wrap"></section><section id="tools" class="pane hidden rounded bg-slate-900 p-4 min-h-[55vh] whitespace-pre-wrap font-mono text-sm text-amber-200"></section><div class="mt-4 flex gap-2"><textarea id="q" class="grow rounded bg-slate-800 p-3" placeholder="Send an optional thought to Researcher"></textarea><button class="rounded bg-emerald-600 px-5" onclick="go()">Start / continue</button></div></main><script>const panes={reasoning:document.getElementById('reasoning'),conversation:document.getElementById('conversation'),tools:document.getElementById('tools')};document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{document.querySelectorAll('.pane').forEach(p=>p.classList.add('hidden'));panes[b.dataset.pane].classList.remove('hidden');document.querySelectorAll('.tab').forEach(x=>x.className='tab rounded bg-slate-700 px-4 py-2');b.className='tab rounded bg-sky-600 px-4 py-2'});function add(x){if(x.event==='reasoning_delta')panes.reasoning.textContent+=x.text;else if(x.event==='content_delta')panes.conversation.textContent+=x.text;else if(x.event==='assistant'&&!x.streamed){if(x.reasoning)panes.reasoning.textContent+='\\n'+x.reasoning+'\\n';if(x.content)panes.conversation.textContent+='\\n'+x.content+'\\n'}else if(x.event!=='assistant'){panes.tools.textContent+='\\n['+x.event+'] '+(x.tool||x.message||JSON.stringify(x.result||x))+'\\n'}Object.values(panes).forEach(p=>p.scrollTop=p.scrollHeight)}function connect(){let ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');ws.onopen=()=>document.getElementById('status').textContent='streaming live';ws.onmessage=e=>add(JSON.parse(e.data));ws.onclose=()=>{document.getElementById('status').textContent='reconnecting';setTimeout(connect,1000)}}function go(){let q=document.getElementById('q').value;panes.conversation.textContent+='\\nResearcher: '+q+'\\n';fetch('/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:q})})}connect();</script></body></html>'''
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/ws":
+            key = self.headers.get("Sec-WebSocket-Key")
+            if not key:
+                self.send_error(400, "WebSocket key required"); return
+            accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+            self.send_response(101, "Switching Protocols")
+            self.send_header("Upgrade", "websocket"); self.send_header("Connection", "Upgrade"); self.send_header("Sec-WebSocket-Accept", accept); self.end_headers()
+            with WS_LOCK: WS_CLIENTS.add(self.connection)
+            self.connection.settimeout(1)
+            try:
+                while True:
+                    try:
+                        header = self.connection.recv(2)
+                        if not header: break
+                        length = header[1] & 0x7f
+                        if length == 126: length = struct.unpack("!H", self.connection.recv(2))[0]
+                        elif length == 127: length = struct.unpack("!Q", self.connection.recv(8))[0]
+                        if header[1] & 0x80: self.connection.recv(4)
+                        if length: self.connection.recv(length)
+                    except socket.timeout: continue
+            except OSError: pass
+            finally:
+                with WS_LOCK: WS_CLIENTS.discard(self.connection)
+            return
         if self.path.startswith("/events"):
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             since = int(query.get("since", [0])[0])
@@ -214,7 +256,7 @@ def main():
     global BASE_URL
     p=argparse.ArgumentParser(); p.add_argument("--reset",action="store_true"); p.add_argument("--autostart",action="store_true"); p.add_argument("--webui",action="store_true"); p.add_argument("--test",action="store_true"); p.add_argument("--steps",type=int,default=24); p.add_argument("--llama",default=os.environ.get("LLAMA_BASE_URL",BASE_URL)); a=p.parse_args(); BASE_URL=a.llama
     if a.reset: docker("down","-v");
-    if a.autostart or a.test: docker("up","-d","--build")
+    if a.autostart or a.webui or a.test: docker("up","-d","--build")
     if a.test: tests(); return
     def forever():
         while True:
